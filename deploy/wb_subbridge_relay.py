@@ -14,16 +14,19 @@ Behaviour:
   * Plain (absolute-URI) HTTP requests are forwarded the same way.
   * Nodes of type `http`, `https`, `socks5` and `socks5h` are supported.
 
-Config is re-read on every new connection, so re-rendering the subscription
-bridge (or switching nodes) takes effect without a restart.
+The config is watched: when the bridge re-renders it (a new subscription, a
+different node set, renumbered ports), listeners are opened and closed to
+match within one reload interval, without restarting the process. Each new
+connection re-reads the config too, so node credentials are always current.
 
 Env:
   WB_SUBBRIDGE_CONFIG  path of the rendered config.yaml
                        (default /opt/workbuddy2api-hub/subbridge-data/config.yaml)
   WB_SUBBRIDGE_HOST    override the listen address of every listener
-  WB_SUBBRIDGE_BIND    extra address to bind when the config asks for a
-                       loopback listen address that is not reachable from the
-                       container network (e.g. 127.0.0.1 -> 172.17.0.1)
+  WB_SUBBRIDGE_BIND    extra addresses to bind (comma separated), which is how
+                       one port can be served on docker0 and on the compose
+                       bridge at once
+  WB_SUBBRIDGE_RELOAD  config poll interval in seconds (default 2)
 """
 import base64
 import os
@@ -39,6 +42,12 @@ CONFIG_PATH = os.environ.get(
     "/opt/workbuddy2api-hub/subbridge-data/config.yaml")
 HOST_OVERRIDE = (os.environ.get("WB_SUBBRIDGE_HOST") or "").strip()
 BIND_EXTRA = (os.environ.get("WB_SUBBRIDGE_BIND") or "").strip()
+try:
+    RELOAD_INTERVAL = float(os.environ.get("WB_SUBBRIDGE_RELOAD") or 2.0)
+except ValueError:
+    RELOAD_INTERVAL = 2.0
+if RELOAD_INTERVAL < 0.5:
+    RELOAD_INTERVAL = 0.5
 
 READ_LIMIT = 65536
 
@@ -315,7 +324,7 @@ class Handler(socketserver.BaseRequestHandler):
             if len(parts) < 2:
                 return
             method, target = parts[0].upper(), parts[1]
-            proxies, listeners = load_config()
+            proxies, _listeners = load_config()
             listener = self.server.listener
             node = node_for(listener, proxies)
             if not node:
@@ -336,17 +345,22 @@ class Handler(socketserver.BaseRequestHandler):
 class ListenerServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    listener = None
+    bind_label = ""
 
 
 def bind_addresses(listener):
     """The addresses one listener is served on.
 
     The rendered listen address comes first; WB_SUBBRIDGE_HOST overrides it and
-    WB_SUBBRIDGE_BIND adds further addresses (comma separated), which is how a
-    host serves the same port on docker0 and on the compose bridge at once.
+    WB_SUBBRIDGE_BIND adds further addresses, which is how a host serves the
+    same port on docker0 and on the compose bridge at once.
     """
     listen = str(listener.get("listen") or "127.0.0.1").strip()
-    port = int(listener.get("port") or 0)
+    try:
+        port = int(listener.get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
     addresses = []
     if HOST_OVERRIDE:
         addresses.append(HOST_OVERRIDE)
@@ -360,48 +374,85 @@ def bind_addresses(listener):
     return out, port
 
 
-def main():
-    log("relay starting, config=%s" % CONFIG_PATH)
-    servers = []
-    try:
-        proxies, listeners = load_config()
-    except RuntimeError as exc:
-        log("startup failed: %s" % exc)
-        return 1
-    if not listeners:
-        log("no listeners in config; waiting for a render")
-        while True:
-            time.sleep(10)
-            try:
-                proxies, listeners = load_config()
-            except RuntimeError:
-                continue
-            if listeners:
-                break
+def wanted_bindings(listeners):
+    """Map (address, port) -> listener for the current render."""
+    wanted = {}
     for listener in listeners:
         addresses, port = bind_addresses(listener)
-        bound = False
+        if not port:
+            continue
         for address in addresses:
-            try:
-                server = ListenerServer((address, port), Handler)
-                server.listener = listener
-                servers.append(server)
-                bound = True
-                log("serving listener %s on %s:%s -> node %s"
-                    % (listener.get("name"), address, port, listener.get("proxy")))
-            except OSError as exc:
-                log("cannot bind %s:%s (%s)" % (address, port, exc))
-        if not bound:
-            log("listener %s has no bindable address" % listener.get("name"))
-    if not servers:
-        log("no listener could be served")
-        return 1
-    threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
-    for thread in threads:
-        thread.start()
+            wanted[(address, port)] = listener
+    return wanted
+
+
+def describe(listener):
+    return "%s -> node %s" % (listener.get("name"), listener.get("proxy"))
+
+
+def reconcile(servers, wanted):
+    """Open and close listeners so the process matches the current render."""
+    for key in list(servers):
+        if key in wanted:
+            continue
+        server = servers.pop(key)
+        log("closing listener %s on %s (gone from config)"
+            % (describe(server.listener), server.bind_label))
+        try:
+            server.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            server.server_close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    for key, listener in wanted.items():
+        address, port = key
+        server = servers.get(key)
+        if server is not None:
+            if server.listener.get("proxy") != listener.get("proxy"):
+                log("rebinding listener %s on %s:%s (node changed)"
+                    % (listener.get("name"), address, port))
+            server.listener = listener
+            continue
+        try:
+            server = ListenerServer((address, port), Handler)
+        except OSError as exc:
+            log("cannot bind %s:%s (%s)" % (address, port, exc))
+            continue
+        server.listener = listener
+        server.bind_label = "%s:%s" % (address, port)
+        servers[key] = server
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        log("serving listener %s on %s:%s (%s)"
+            % (listener.get("name"), address, port, describe(listener)))
+
+
+def main():
+    log("relay starting, config=%s reload=%ss bind_extra=%r"
+        % (CONFIG_PATH, RELOAD_INTERVAL, BIND_EXTRA))
+    servers = {}
+    warned = False
     while True:
-        time.sleep(3600)
+        try:
+            _proxies, listeners = load_config()
+        except RuntimeError as exc:
+            if not warned:
+                log("config unreadable (%s); keeping current listeners" % exc)
+                warned = True
+            time.sleep(RELOAD_INTERVAL)
+            continue
+        warned = False
+        try:
+            reconcile(servers, wanted_bindings(listeners))
+        except Exception as exc:  # noqa: BLE001
+            log("reconcile failed: %r" % (exc,))
+        time.sleep(RELOAD_INTERVAL)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

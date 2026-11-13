@@ -85,7 +85,9 @@ relay 的行为与 mihomo listener 对齐：
 - `CONNECT host:port` 透传到该 listener 对应的节点，节点要密码时自动补 `Proxy-Authorization: Basic`；
 - 普通绝对 URI 的 HTTP 请求同样转发；
 - 支持 `http` / `https` / `socks5` / `socks5h` 四种节点类型；
-- 每次新连接都重读配置，所以面板里重渲染订阅或换节点后无需重启。
+- **监听端口跟着配置热重载**：轮询 `config.yaml`（默认 2 秒），新增的 listener 会被打开，
+  从配置里消失的会被关闭，节点改名则原地换绑定——重渲染订阅、加节点、换端口都不需要重启进程；
+- 每次新连接仍会重读配置，所以节点凭据永远是当前的。
 
 配置项（systemd `Environment=`）：
 
@@ -94,6 +96,10 @@ relay 的行为与 mihomo listener 对齐：
 | `WB_SUBBRIDGE_CONFIG` | 渲染出来的 `config.yaml` 路径 |
 | `WB_SUBBRIDGE_HOST` | 覆盖所有 listener 的监听地址 |
 | `WB_SUBBRIDGE_BIND` | 额外绑定地址（容器网络够不到 `127.0.0.1` 时绑 `172.17.0.1`） |
+| `WB_SUBBRIDGE_RELOAD` | 配置轮询间隔（秒，默认 `2`，最小 `0.5`） |
+
+> 早期版本只在启动时创建监听 socket，订阅重渲染后端口号一变（例如 `17901` → `17902~17908`）
+> 就会出现「槽测试 `Connection refused`」。现在监听集合与配置保持一致，不需要手工重启。
 
 ## 4. 探测开关 / Probe switches
 
@@ -122,7 +128,8 @@ curl -s -X POST http://127.0.0.1:8788/proxy/slots/test \
   -H "Content-Type: application/json" -H "X-Panel-Token: $PANEL_TOKEN" \
   -d '{"id":"slot-1"}'
 
-# 2) 启用槽（url 填 relay 的监听地址，例如 http://172.17.0.1:17901）
+# 2) 启用槽（url 填 relay 在该节点上的监听地址）
+#    端口由订阅桥分配，看 accounts/settings.json 里的 proxy_slots，或 subbridge-data/portmap.json
 curl -s -X POST http://127.0.0.1:8788/proxy/slots/save ...
 
 # 3) 账号绑定槽
@@ -162,8 +169,9 @@ bash ops.sh backup     # 账号池备份（保留 14 天）
 
 | 症状 | 原因 / 原因 | 处理 |
 | --- | --- | --- |
-| 槽探测 `ok:false`、`Connection refused` | relay 没起 / 端口没绑到容器够得到的地址 | `systemctl status wb-subbridge-relay`、`ss -ltnp \| grep 17901` |
+| 槽探测 `ok:false`、`Connection refused` | relay 没起 / 端口没绑到容器够得到的地址 / **订阅重渲染后端口号变了** | `systemctl status wb-subbridge-relay`、`ss -ltnp \| grep 179`、`cat subbridge-data/portmap.json`；确认 relay 版本支持热重载（日志出现 `serving listener ...`） |
+| 换了订阅后原来的槽全部报错 | 旧槽记录的端口已经不存在 | 面板里「同步订阅」重新生成槽，再逐个「测试」 |
 | 槽探测 `ok:false`、没有报错 | 回显服务直连不通 | 配 `WB_EXIT_IP_ENDPOINTS` |
 | 归属地显示为空 | 归属地服务直连不通 | 配 `WB_GEO_ENDPOINTS`，或打开 `WB_GEO_VIA_PROXY=1` |
-| 日志里 `egress=direct` | 账号没绑槽，或槽没启用 | 看 `/proxy/slots` 的 `enabled` 与 `bound` |
+| 日志里 `egress=direct` | 账号没绑槽 / 槽没启用 / **绑的槽已被同步流程删掉** | 看 `/proxy/slots` 的 `enabled` 与 `bound`；`accounts/*.json` 里的 `proxySlot` 必须指向现存槽 |
 | 容器重建后订阅没了 | `subbridge-data` 没挂卷 | 跑 `install_relay.sh`（第 2 步会补卷） |
