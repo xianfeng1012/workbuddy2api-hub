@@ -7825,15 +7825,18 @@ def _proxy_port_range():
     return range(17901, 17911)
 
 
-def probe_proxy_exit(proxy_url, timeout=12):
-    """Return (exit_ip, error) for one proxy URL."""
+def probe_proxy_exit(proxy_url, timeout=12, endpoints=None):
+    """Return (exit_ip, error) for one proxy URL.
+
+    The echo services are tried in order, so one service that is unreachable
+    from this network does not hide a working exit. Without WB_EXIT_IP_ENDPOINTS
+    the list holds the single upstream service, as before.
+    """
     try:
         opener = wb_accounts.opener_for_proxy(proxy_url)
         if opener is None:
             return "", "empty proxy url"
-        req = urllib.request.Request("https://api.ipify.org", method="GET")
-        with opener.open(req, timeout=timeout) as resp:
-            return resp.read().decode("utf-8", "replace").strip(), ""
+        return wb_ipintel.fetch_exit_ip(opener, timeout=timeout, endpoints=endpoints)
     except Exception as exc:
         return "", str(exc)[:160]
 
@@ -7863,7 +7866,18 @@ def probe_proxy_intel(proxy_url, timeout=12):
     started = time.time()
     exit_ip, error = probe_proxy_exit(proxy_url, timeout=timeout)
     latency_ms = int((time.time() - started) * 1000)
-    intel = wb_ipintel.lookup(exit_ip) if exit_ip else wb_ipintel.empty()
+    intel = wb_ipintel.empty()
+    if exit_ip:
+        # The lookup normally goes out directly: it has to describe an exit
+        # without asking that exit. When WB_GEO_VIA_PROXY is on, a geo service
+        # that cannot be reached directly is retried through the exit itself.
+        geo_opener = None
+        if wb_ipintel.geo_via_proxy_enabled():
+            try:
+                geo_opener = wb_accounts.opener_for_proxy(proxy_url)
+            except Exception:
+                geo_opener = None
+        intel = wb_ipintel.lookup(exit_ip, opener=geo_opener)
     # Two steps, two outcomes. `ok` covers the proxy probe only: the lookup is a
     # separate third-party call that fails on its own (blocked, timeout, 429, a
     # reply without a status). Callers that already know an exit need to tell

@@ -224,6 +224,9 @@ export ANTHROPIC_API_KEY="你在看板设置中添加并绑定的API_Key"
 | `WB_SANITIZE_LOOSE_BILLING` | `0` | 计费头的宽松兜底：严格解析认不出时，按「像计费头」（含 ≥2 个 `cc_*=` / `cch=` 键值、且不超过 400 字符）整段删除。默认关闭，保持 #853 之后的严格语义；客户端改字段名导致每轮前缀命中率归零时才需要打开 |
 | `WB_MSGSTAT_SHARDS` | `0` | 单发 `/v1/messages` 请求收敛到几个账号上（0 = 关闭）。打开后同一 *(key, 模型, system, tools)* 组合的一次性调用固定复用 ≤N 个账号，避免被首条 user 文本打散到整池；上游 prompt 缓存按账号存放，换号即整段重付 |
 | `WB_MSGSTAT_DAILY_SALT` | `1` | 上一条的亲和键带当天日期盐，每天各桶重新开一次；`0` 关闭（键跨天不变） |
+| `WB_EXIT_IP_ENDPOINTS` | `https://api.ipify.org` | 出口 IP 回显服务列表（`|` 或 `;` 分隔，按顺序试，第一个返回合法 IP 的胜出）。默认只用上游那一个，所以不设置时行为与从前完全一致；国内网络里 api.ipify.org 不可达时，可换成本地可达的回显服务 |
+| `WB_GEO_ENDPOINTS` | `http://ip-api.com/json/{ip}?...` | 出口 IP 的归属地查询服务列表（同样按顺序试，`{ip}` 会被替换成被查的地址）。默认只用上游 ip-api.com |
+| `WB_GEO_VIA_PROXY` | `0` | 归属地查询直连失败时，是否允许再经出口代理重试一次（`1` / `true` / `yes` / `on` 打开）。默认关闭：查询本就是为了描述这个出口，不该由这个出口自己回答 |
 
 遇到上游 `400 / 11-128` 时，先按 [`docs/TROUBLESHOOTING-11-128.md`](docs/TROUBLESHOOTING-11-128.md) 收集同一请求的
 身份、最小请求和提示词对照结果；不要先轮换账号。
@@ -252,7 +255,7 @@ python tests/run_all.py            # 全部套件
 python tests/run_all.py realm      # 只跑名字里含 realm 的
 ```
 
-- 306 个套件：229 个 Python + 77 个 JS；JS 需要 PATH 上有 `node`，缺失时会跳过并提示。
+- 307 个套件：230 个 Python + 77 个 JS；JS 需要 PATH 上有 `node`，缺失时会跳过并提示。
 - `tests/_mobile_check.py` 是独立的 Playwright 手机/桌面布局检查器（需自行安装 Playwright），按需手动运行，不在上面的套件集里。
 - `tests/_visual_recent.py` 是同一类手动检查器：用合成 fixture 起一份 1480 宽的「请求列表」，验证失败徽章点开的详情弹窗、四个过滤下拉真的把参数发到 `/usage/recent`，并把列表 / 弹窗 / 筛选条截图写到系统临时目录的 `wb-visual-recent/`。
 - CI（`.github/workflows/tests.yml`）跑同一条命令：Ubuntu 上 python 3.9 与 3.12（3.9 是本项目声称的最低版本），Windows 上 python 3.12；推送 `v*` tag 时额外断言 **tag == 源码版本**（`-ci` 演练 tag 豁免）。
@@ -262,6 +265,12 @@ python tests/run_all.py realm      # 只跑名字里含 realm 的
 ## 七、版本更新记录 (Changelog)
 
 本版更新与完整历史版本请查阅 **[docs/CHANGELOG.md](docs/CHANGELOG.md)**。
+
+### Unreleased
+
+- **出口 IP 与归属地查询支持备选服务链**：代理槽的「出口 IP」原来只问一个回显服务（api.ipify.org），归属地也只问一个查询服务（ip-api.com）。任何一边不可达（国内网络里这两个域名常常打不通），槽就会被判成「没有出口」，哪怕代理本身一直在正常转发。现在两边都按顺序试一串服务：第一个返回合法 IP 的回显服务胜出，查询服务则读懂几种常见的字段写法（`country` / `country_name`、`country_code`、`isp` / `org` / `organization`、`asn` / `as`，以及 `hosting` / `datacenter` 判定住宅还是机房）。两个列表都由环境变量给（`WB_EXIT_IP_ENDPOINTS`、`WB_GEO_ENDPOINTS`，`|` 分隔），**不设置时仍只用上游那一个服务，老安装行为不变**；`WB_GEO_VIA_PROXY` 默认关闭，打开后查询服务直连不通时可以再经出口代理重试一次。
+- **出口 IP 与归属地查询支持备选服务链（English）**：A proxy slot's exit address used to come from a single echo service (api.ipify.org) and its country from a single lookup service (ip-api.com). If either was unreachable - which is common on a mainland China network - the slot was reported as having no exit even while the proxy itself kept forwarding. Both calls now walk a list of services and take the first answer that is usable: the exit echo has to return a valid address, and the geo lookup understands the common field spellings (`country` / `country_name`, `country_code`, `isp` / `org` / `organization`, `asn` / `as`, plus `hosting` / `datacenter` for the residential / machine-room split). Both lists are opt-in (`WB_EXIT_IP_ENDPOINTS`, `WB_GEO_ENDPOINTS`, pipe separated); without them the single upstream service is used and existing installations behave exactly as before. `WB_GEO_VIA_PROXY` is off by default; switched on, a geo service that cannot be reached directly is retried once through the exit.
+
 ### v2.1.3
 
 - **运营活动与成长任务补全**：新增星巴克协作、记者节福利活动，接入任务读取、`viewed`、事件上报、`claim` 与 `claimed_at` 回读；技能分享改为创建真实分享渠道并确认进度后领奖；模板任务按服务端场景逐组上报四事件。手机 App 对话任务只提示、不伪造。
