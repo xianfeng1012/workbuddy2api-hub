@@ -1,0 +1,32 @@
+# 生产 compose / Production compose for a fork deployment.
+#
+# Every value can be overridden from the environment or an .env file next to
+# this file, e.g. `WB_IMAGE=my-registry/my-fork:2026-11-13 docker compose up -d`.
+#
+# The three probe switches stay empty by default: empty means "not set", and
+# the gateway then uses exactly the upstream defaults (api.ipify.org +
+# ip-api.com). Fill them in on a network where those two are unreachable.
+services:
+  wb-proxy:
+    image: ${WB_IMAGE:-xianfeng1012/workbuddy2api-hub:latest}
+    container_name: wb-proxy
+    restart: unless-stopped
+    user: "${PUID:-0}:${PGID:-0}"
+    ports:
+      - "${WB_PORT:-8788}:8788"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8788
+      - TZ=Asia/Shanghai
+      # Exit echo chain (pipe separated). Empty = upstream default only.
+      - WB_EXIT_IP_ENDPOINTS=${WB_EXIT_IP_ENDPOINTS:-}
+      # Geo lookup chain ("{ip}" placeholder). Empty = upstream default only.
+      - WB_GEO_ENDPOINTS=${WB_GEO_ENDPOINTS:-}
+      # "1" lets the geo lookup go through the exit proxy being probed.
+      - WB_GEO_VIA_PROXY=${WB_GEO_VIA_PROXY:-}
+    volumes:
+      - ./accounts:/app/accounts
+      - ./usage:/app/usage
+      # The subscription bridge renders its data here; keeping it on the host
+      # survives a container rebuild.
+      - ./subbridge-data:/app/subbridge-data

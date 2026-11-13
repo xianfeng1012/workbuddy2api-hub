@@ -1,0 +1,21 @@
+# Fork build: official prebuilt image as the base, this repository's sources
+# on top of it.
+#
+# The official image already ships the compiled Go/uTLS bridge and the Python
+# 3.11 runtime, so the fork image is "official image + fork sources":
+#
+#   docker build -f deploy/Dockerfile.fork -t <your-image> .
+#
+# On a host that cannot reach ghcr.io / registry-1.docker.io directly, point
+# BASE_IMAGE at a mirror that answers from that network:
+#
+#   docker build --build-arg BASE_IMAGE=ghcr.nju.edu.cn/ardeyouxipianyi/workbuddy2api-hub:latest \
+#     -f deploy/Dockerfile.fork -t <your-image> .
+ARG BASE_IMAGE=ghcr.nju.edu.cn/ardeyouxipianyi/workbuddy2api-hub:latest
+FROM ${BASE_IMAGE}
+
+WORKDIR /app
+COPY wb_*.py dashboard.html ./
+
+LABEL org.opencontainers.image.source="https://github.com/xianfeng1012/workbuddy2api-hub"
+LABEL org.opencontainers.image.revision="fork-build"
