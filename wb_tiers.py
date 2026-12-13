@@ -113,6 +113,44 @@ def snapshot(realm=None):
         return merged
 
 
+# 实测需要付费账号的模型（2026-12-09，CN 号池）。
+#
+# 上游 /v3/config 的 modelTiers 在本号池里从未下发过（ingested_at 一直是
+# None），所以 requires_pro() 永远返回 False ——「只列可用模型」开关对
+# hy3 这类 PRO 模型完全失效，客户端选到就撞 11158
+# "model [hy3] is not allowed for user type [personal_free_user]"。
+#
+# 这份内置名单是兜底：上游下发 modelTiers 时它被正常数据覆盖语义不变，
+# 没下发时也能把已知的付费门控模型标出来。新增模型验证后加进来即可。
+BUNDLED_PRO_MODELS = frozenset({
+    "hy3",
+    "hy3-x",
+})
+
+
+def bundled_pro_model(model):
+    """True when the model is on the bundled paid-only list.
+
+    This is a *catalogue* hint, not a scheduling gate: it says "the upstream
+    refuses this model for free accounts" (11158), so the gateway must not
+    advertise it to a pool that only has free accounts. It deliberately does
+    NOT block `Account.ready()`: that path decides which account serves a
+    request, and a model-level cooldown on one model must never take the same
+    account's other models down with it.
+    """
+    return str(model or "").strip() in BUNDLED_PRO_MODELS
+
+
+def pro_only(model, realm=None):
+    """True when the model needs a paid account, by either source.
+
+    The upstream tier map is authoritative when it has the model; the bundled
+    list is the fallback for the pools where the upstream never delivers
+    `modelTiers` at all.
+    """
+    return requires_pro(model, realm) or bundled_pro_model(model)
+
+
 def requires_pro(model, realm=None):
     """True when the model is gated to paid accounts.
 

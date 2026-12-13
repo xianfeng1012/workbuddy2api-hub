@@ -13125,6 +13125,10 @@ def models_available_for(model, realm):
     only account is cooling for a minute would make auto-discovering clients
     re-read the catalogue over and over. With no pool at all this returns True,
     so a fresh install still advertises the full catalogue.
+
+    `pro_only` covers both the upstream tier map and the bundled fallback
+    list, so a pool whose upstream never delivered `modelTiers` still stops
+    advertising a model the upstream refuses for free accounts (11158).
     """
     if POOL is None:
         return True
@@ -13133,7 +13137,7 @@ def models_available_for(model, realm):
               if a.realm == realm and a.enabled and a.access_token]
     if not usable:
         return False
-    if wb_tiers.requires_pro(model, realm):
+    if wb_tiers.pro_only(model, realm):
         return any(getattr(a, "is_paid_user", False) for a in usable)
     return True
 
@@ -16429,7 +16433,7 @@ def model_fixed_effort(model):
 # model」；low / minimal / medium / high / xhigh / max 任一档都 200。同一轮把
 # 目录里其余模型都不带档位打了一遍，全部照常 200 —— 所以只对名单内的模型补档，
 # 名单外的出站字节不变。
-EXPLICIT_EFFORT_MODELS = frozenset({"glm-5.1"})
+EXPLICIT_EFFORT_MODELS = frozenset({"glm-5.1", "glm-5v-turbo"})
 
 
 def ensure_explicit_effort(body, model):
@@ -22975,10 +22979,13 @@ class Handler(BaseHTTPRequestHandler):
         # 实际拦截不可能互相矛盾：被门控的模型在本地就被拒，请求根本发不到
         # 上游——这也是「撞到 11158 才写标」那条旧通道后来一直空着的原因。
         # 没有标注 = 未知，不等于可用。
+        # `pro_only` 额外覆盖内置兜底名单：上游没下发 modelTiers 的号池里，
+        # hy3 这类模型照样要标成「仅限 PRO」，否则面板会误导用户去调一个
+        # 上游必然拒收的模型。
         label_realm = req_realm or CURRENT_REALM
         gate_at = wb_tiers.ingested_at(label_realm)
         for m in data:
-            if wb_tiers.requires_pro(m.get("id"), label_realm):
+            if wb_tiers.pro_only(m.get("id"), label_realm):
                 m["entitlement"] = {
                     "source": "catalog",
                     "required": "standard",
